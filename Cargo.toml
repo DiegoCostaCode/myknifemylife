@@ -1,0 +1,24 @@
+[package]
+name = "my-knife-my-life"
+version = "0.1.0"
+edition = "2024"
+description = "CSFloat knife deal radar with liquidity checks and Meta WhatsApp Cloud API alerts — Minha Faca, Minha Vida."
+authors = ["Diego Costa"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dotenvy = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
