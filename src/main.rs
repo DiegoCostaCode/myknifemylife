@@ -15,6 +15,7 @@ use tracing_subscriber::EnvFilter;
 use crate::adapters::csfloat::CsFloatClient;
 use crate::adapters::fx::fetch_usd_brl_rate;
 use crate::adapters::notifier::console::ConsoleNotifier;
+use crate::adapters::notifier::rabbitmq::RabbitMqNotifier;
 use crate::adapters::notifier::sound::SoundNotifier;
 use crate::adapters::notifier::whatsapp::WhatsAppCloudNotifier;
 use crate::adapters::report::{
@@ -65,6 +66,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::TestWhatsapp => run_test_whatsapp(&cli).await,
+        Command::TestRabbitmq => run_test_rabbitmq(&cli).await,
         Command::Scan => {
             let api_key = cli.require_csfloat_api_key()?;
             let mut store = JsonSeenStore::load(cli.seen_store_path.clone())?;
@@ -136,6 +138,9 @@ fn build_notifiers(cli: &Cli) -> Result<Vec<Box<dyn Notifier>>> {
     }
     if cli.sound && !cli.dry_run && cli.format == OutputFormat::Console {
         list.push(Box::new(SoundNotifier::new(cli.sound_volume)));
+    }
+    if let Some(rmq_cfg) = cli.rabbitmq_config() {
+        list.push(Box::new(RabbitMqNotifier::new(rmq_cfg)));
     }
     if let Some(wa_cfg) = cli.whatsapp_config()? {
         list.push(Box::new(WhatsAppCloudNotifier::new(wa_cfg)?));
@@ -782,5 +787,47 @@ async fn run_test_whatsapp(cli: &Cli) -> Result<()> {
     let wa = WhatsAppCloudNotifier::new(wa_cfg)?;
     wa.notify_deal(&sample).await?;
     info!("Sample WhatsApp alert sent successfully!");
+    Ok(())
+}
+
+async fn run_test_rabbitmq(cli: &Cli) -> Result<()> {
+    let rmq_cfg = cli.rabbitmq_config().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Set RABBITMQ_URL in .env (e.g., amqp://notify:notify123@localhost:5672/) before running test-rabbitmq."
+        )
+    })?;
+
+    let sample = KnifeDeal {
+        listing_id: "1057209663810046580".to_string(),
+        kind: ItemKind::Glove,
+        market_hash_name: "★ Specialist Gloves | Mogul (Minimal Wear)".to_string(),
+        wear_name: "Minimal Wear".to_string(),
+        float_value: Some(0.11842),
+        low_float_tier: false,
+        paint_seed: Some(420),
+        price_usd: 117.00,
+        price_brl: 664.33,
+        benchmark_usd: 126.87,
+        benchmark_brl: 720.37,
+        floor_usd: Some(127.78),
+        median_sale_usd: Some(126.87),
+        trend_3v10_pct: Some(5.4),
+        sales_7d: Some(31),
+        sales_30d: Some(40),
+        ref_quantity: 120,
+        gross_discount_pct: 7.78,
+        net_profit_brl: 41.63,
+        net_margin_pct: 6.27,
+        buy_url: "https://csfloat.com/item/1057209663810046580".to_string(),
+        seller_median_trade_mins: Some(5),
+        seller_reliability_pct: Some(99.0),
+    };
+
+    let console = ConsoleNotifier;
+    console.notify_deal(&sample).await?;
+
+    let rmq = RabbitMqNotifier::new(rmq_cfg);
+    rmq.notify_deal(&sample).await?;
+    info!("Sample RabbitMQ event published successfully!");
     Ok(())
 }

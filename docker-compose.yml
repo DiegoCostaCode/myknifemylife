@@ -1,0 +1,77 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: mkml-rabbitmq
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5672:5672"   # AMQP (local only)
+      - "127.0.0.1:15672:15672" # Management UI: http://localhost:15672
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-notify}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-notify123}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  notify-hub:
+    build:
+      # Points to the sibling `notify-hub` repo by default; override via NOTIFY_HUB_CONTEXT if stored elsewhere.
+      context: ${NOTIFY_HUB_CONTEXT:-../notify-hub}
+    container_name: mkml-notify-hub
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    env_file:
+      - path: ../notify-hub/.env
+        required: false
+      - path: .env
+        required: false
+    environment:
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-notify}:${RABBITMQ_PASS:-notify123}@rabbitmq:5672/
+      RABBITMQ_EXCHANGE: ${RABBITMQ_EXCHANGE:-notifications.topic}
+      RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-notify.telegram.skins}
+      RABBITMQ_BINDING_KEY: ${RABBITMQ_BINDING_KEY:-csfloat.#}
+      RABBITMQ_DLX: ${RABBITMQ_DLX:-notifications.dlx}
+      RABBITMQ_DLQ: ${RABBITMQ_DLQ:-notify.telegram.skins.dlq}
+      HEALTH_ADDR: 0.0.0.0:8085
+    ports:
+      - "127.0.0.1:8085:8085"
+
+  radar:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mkml-radar
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      notify-hub:
+        condition: service_started
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-notify}:${RABBITMQ_PASS:-notify123}@rabbitmq:5672/%2f
+      RABBITMQ_EXCHANGE: ${RABBITMQ_EXCHANGE:-notifications.topic}
+      RABBITMQ_ROUTING_KEY: ${RABBITMQ_ROUTING_KEY:-csfloat.deal.found}
+      ENABLE_SOUND: "false"
+      ITEM_SCOPE: ${ITEM_SCOPE:-knives-and-gloves}
+      MIN_BUDGET_BRL: ${MIN_BUDGET_BRL:-350}
+      MAX_BUDGET_BRL: ${MAX_BUDGET_BRL:-960}
+      MIN_DISCOUNT_PCT: ${MIN_DISCOUNT_PCT:-4.5}
+      MIN_NET_MARGIN_PCT: ${MIN_NET_MARGIN_PCT:-2.0}
+      MIN_SALES_7D: ${MIN_SALES_7D:-5}
+      SCAN_PAGES: ${SCAN_PAGES:-1}
+      WATCH_INTERVAL_SECS: ${WATCH_INTERVAL_SECS:-120}
+    volumes:
+      - ./data:/app/data
+    command: ["watch"]
+
+volumes:
+  rabbitmq_data:

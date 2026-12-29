@@ -256,21 +256,36 @@ pub fn evaluate_buy_order(
         )));
     }
 
-    // Suggest bidding $0.01 above current top Buy Order (capped at target_bid_cents),
-    // or p10 real sale capped at target_bid_cents when the book is empty.
+    // CSFloat Buy Orders only accept whole-dollar USD amounts (no $0.01 outbidding).
+    // Compute the smallest whole-dollar bid strictly above the current top Buy Order,
+    // or floor(min(p10, target)) to whole dollars when the book is empty.
+    let next_whole_dollar_above = |cents: u64| (cents / 100 + 1) * 100;
+    let floor_whole_dollar = |cents: u64| (cents / 100) * 100;
+
     let suggested_bid_cents = match top_bo_cents {
-        Some(top) if top >= target_bid_cents => {
-            return Some(miss(format!(
-                "top_bo_above_target(${:.2}>=${:.2})",
-                top as f64 / 100.0,
-                target_bid_cents as f64 / 100.0
-            )));
+        Some(top) => {
+            let outbid_cents = next_whole_dollar_above(top);
+            if outbid_cents > target_bid_cents {
+                return Some(miss(format!(
+                    "top_bo_above_target(need_${:.0}>${:.2},top=${:.2})",
+                    outbid_cents as f64 / 100.0,
+                    target_bid_cents as f64 / 100.0,
+                    top as f64 / 100.0
+                )));
+            }
+            outbid_cents
         }
-        Some(top) => (top + 1).min(target_bid_cents),
-        None => sales
-            .p10_sale_30d_cents
-            .unwrap_or(target_bid_cents)
-            .min(target_bid_cents),
+        None => {
+            let raw = sales
+                .p10_sale_30d_cents
+                .unwrap_or(target_bid_cents)
+                .min(target_bid_cents);
+            let whole = floor_whole_dollar(raw);
+            if whole == 0 {
+                return Some(miss("target_below_$1".to_string()));
+            }
+            whole
+        }
     };
 
     let suggested_bid_usd = suggested_bid_cents as f64 / 100.0;
@@ -412,7 +427,7 @@ mod tests {
         );
         let sales = healthy_sales(36_500, 12);
         // Fair resale = min($360, $365) = $360. Target at -6% = $338.40.
-        // Current top buy order is $332 -> we can bid $332.01 to be #1!
+        // Current top buy order is $332 -> CSFloat requires whole-dollar bids, so we bid $333!
         let book = vec![BuyOrderEntry {
             price: 33_200,
             qty: Some(2),
@@ -431,9 +446,50 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        assert!((opp.suggested_bid_usd - 332.01).abs() < 0.001);
+        assert!((opp.suggested_bid_usd - 333.00).abs() < 0.001);
         assert!(opp.fills_at_target_30d >= 2);
         assert!(opp.net_margin_pct > 5.0);
+
+        // Fractional top buy order ($332.50) also rounds up to the next whole dollar ($333.00).
+        let fractional_book = vec![BuyOrderEntry {
+            price: 33_250,
+            qty: Some(1),
+            quantity: None,
+            expression: None,
+        }];
+        let opp_frac = evaluate_buy_order(
+            &listing,
+            36_000,
+            &sales,
+            &fractional_book,
+            &sample_criteria(ItemScope::KnivesAndGloves),
+            6.0,
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        assert!((opp_frac.suggested_bid_usd - 333.00).abs() < 0.001);
+
+        // Top buy order at $338.00 leaves $0.40 under $338.40, but next whole dollar ($339.00)
+        // exceeds the target so it must be rejected.
+        let edge_book = vec![BuyOrderEntry {
+            price: 33_800,
+            qty: Some(1),
+            quantity: None,
+            expression: None,
+        }];
+        let edge_miss = evaluate_buy_order(
+            &listing,
+            36_000,
+            &sales,
+            &edge_book,
+            &sample_criteria(ItemScope::KnivesAndGloves),
+            6.0,
+            1,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(edge_miss.reason.starts_with("top_bo_above_target"));
 
         // If top buy order is already $350 (>= $338.40 target), it must be rejected!
         let crowded_book = vec![BuyOrderEntry {

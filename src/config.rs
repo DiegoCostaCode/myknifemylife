@@ -157,6 +157,18 @@ pub struct Cli {
     /// Approved Meta template language code (e.g., pt_BR, en_US)
     #[arg(long, env = "WHATSAPP_TEMPLATE_LANG", default_value = "pt_BR")]
     pub whatsapp_template_lang: String,
+
+    /// Optional RabbitMQ AMQP URL to publish deal events (e.g., amqp://notify:notify123@localhost:5672/)
+    #[arg(long, env = "RABBITMQ_URL", hide_env_values = true)]
+    pub rabbitmq_url: Option<String>,
+
+    /// RabbitMQ Topic Exchange where notification events are published
+    #[arg(long, env = "RABBITMQ_EXCHANGE", default_value = "notifications.topic")]
+    pub rabbitmq_exchange: String,
+
+    /// RabbitMQ routing key used for verified CSFloat deal alerts
+    #[arg(long, env = "RABBITMQ_ROUTING_KEY", default_value = "csfloat.deal.found")]
+    pub rabbitmq_routing_key: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -197,6 +209,8 @@ pub enum Command {
     },
     /// Send a sample knife deal alert via Meta WhatsApp Cloud API to verify credentials
     TestWhatsapp,
+    /// Publish a sample deal event to RabbitMQ (notifications.topic) to verify broker & notify-hub delivery
+    TestRabbitmq,
     /// Play the subtle "plim" notification chime to preview volume & tone
     TestSound,
 }
@@ -209,6 +223,13 @@ pub enum WhatsAppMode {
     Text,
     /// Approved Utility template message (works proactively outside the 24h window)
     Template,
+}
+
+#[derive(Debug, Clone)]
+pub struct RabbitMqConfig {
+    pub url: String,
+    pub exchange: String,
+    pub routing_key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +313,22 @@ impl Cli {
                  Generate one at https://csfloat.com/profile -> Developers -> New Key \
                  and set CSFLOAT_API_KEY in `.env`.",
             )
+    }
+
+    pub fn rabbitmq_config(&self) -> Option<RabbitMqConfig> {
+        if self.dry_run {
+            return None;
+        }
+        let url = self
+            .rabbitmq_url
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        Some(RabbitMqConfig {
+            url,
+            exchange: self.rabbitmq_exchange.clone(),
+            routing_key: self.rabbitmq_routing_key.clone(),
+        })
     }
 
     pub fn whatsapp_config(&self) -> Result<Option<WhatsAppConfig>> {
