@@ -357,10 +357,17 @@ async fn handle_delivery(
     let received_at = Utc::now();
     let queue_latency_ms = cmd.queue_latency_ms(received_at);
     let is_dry_run = guardrails.mode == ExecutorMode::DryRun;
+    // Namespace idempotency keys by mode so switching from `dry-run` -> `on` never skips real execution!
+    let idem_key = if is_dry_run {
+        format!("dry:{}", cmd.command_id)
+    } else {
+        format!("live:{}", cmd.command_id)
+    };
 
-    if trade_store.was_command_processed(&cmd.command_id) {
+    if trade_store.was_command_processed(&idem_key) {
         info!(
             command_id = %cmd.command_id,
+            mode = ?guardrails.mode,
             "Duplicate ActionCommand skipped by idempotency guard"
         );
         let _ = delivery.ack(BasicAckOptions::default()).await;
@@ -400,7 +407,7 @@ async fn handle_delivery(
 
     match outcome {
         Ok(()) => {
-            if let Err(err) = trade_store.mark_command_processed(&cmd.command_id) {
+            if let Err(err) = trade_store.mark_command_processed(&idem_key) {
                 error!(%err, command_id = %cmd.command_id, "Failed to persist command idempotency key");
             }
             if let Err(err) = delivery.ack(BasicAckOptions::default()).await {

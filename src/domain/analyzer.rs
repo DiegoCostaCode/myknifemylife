@@ -234,12 +234,14 @@ pub fn evaluate_buy_order(
         criteria,
         target_discount_pct,
         min_historical_fills,
+        0,
         None,
     )
 }
 
-/// Same as [`evaluate_buy_order`], with an optional short-term trend floor (`min_trend_3v10_pct`,
-/// e.g. `-5.0`) to reject "falling knife" skins automatically in continuous `watch-bo` alerts.
+/// Same as [`evaluate_buy_order`], with recent 7d fill floor (`min_historical_fills_7d`) and
+/// optional short-term trend floor (`min_trend_3v10_pct`, e.g. `-5.0`) to reject cold or
+/// "falling knife" skins automatically in continuous `watch-bo` alerts.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_buy_order_with_trend(
     listing: &Listing,
@@ -249,6 +251,7 @@ pub fn evaluate_buy_order_with_trend(
     criteria: &DealCriteria,
     target_discount_pct: f64,
     min_historical_fills: u32,
+    min_historical_fills_7d: u32,
     min_trend_3v10_pct: Option<f64>,
 ) -> Option<Result<BuyOrderOpportunity, BuyOrderMiss>> {
     let kind = listing.matches_scope(criteria.item_scope)?;
@@ -313,6 +316,13 @@ pub fn evaluate_buy_order_with_trend(
         return Some(miss(format!(
             "no_hist_fills_at_{:.0}%({}<{})",
             target_discount_pct, fills_30d, min_historical_fills
+        )));
+    }
+
+    if fills_7d < min_historical_fills_7d {
+        return Some(miss(format!(
+            "no_recent_fills_7d({}<{})",
+            fills_7d, min_historical_fills_7d
         )));
     }
 
@@ -625,7 +635,12 @@ pub fn evaluate_auto_buy(
 pub struct AutoBoPolicy {
     pub min_budget_brl: f64,
     pub max_budget_brl: f64,
+    /// Minimum net margin (%) required to keep an active #1 BO without lowering it (default 3.0%).
     pub min_net_margin_pct: f64,
+    /// Stricter net margin (%) required before proactively raising a BO to win #1 (default 4.0%).
+    pub min_net_margin_pct_raise: f64,
+    /// Minimum net profit in BRL required before proactively raising a BO (avoids $0.10 penny wars).
+    pub min_profit_brl_raise: f64,
     pub min_trend_pct: f64,
     pub cancel_trend_pct: f64,
     pub min_sales_7d_raise: u32,
@@ -837,7 +852,25 @@ pub fn decide_bo_action(
                     ),
                 };
             }
-            if roi >= policy.min_net_margin_pct && next_cents > order.price {
+            let min_roi_raise = policy.min_net_margin_pct_raise.max(policy.min_net_margin_pct);
+            if roi < min_roi_raise {
+                return BoManagementAction::Keep {
+                    reason: format!(
+                        "Retorno +{roi:.1}% abaixo do piso p/ subir ({min_roi_raise:.1}%)"
+                    ),
+                };
+            }
+            if let Some(profit_brl) = status.net_profit_brl_if_outbid {
+                if profit_brl < policy.min_profit_brl_raise {
+                    return BoManagementAction::Keep {
+                        reason: format!(
+                            "Lucro +R${profit_brl:.0} abaixo do mínimo p/ subir (R${:.0})",
+                            policy.min_profit_brl_raise
+                        ),
+                    };
+                }
+            }
+            if next_cents > order.price {
                 return BoManagementAction::Raise {
                     new_price_cents: next_cents,
                     expected_roi_pct: roi,
@@ -1189,11 +1222,56 @@ mod tests {
             &criteria,
             6.0,
             1,
+            0,
             Some(-5.0),
         )
         .unwrap()
         .unwrap_err();
         assert!(res.reason.starts_with("falling_trend"));
+    }
+
+    #[test]
+    fn watch_bo_rejects_zero_recent_7d_fills() {
+        let listing = make_listing(
+            "★ Moto Gloves | Blood Pressure (Minimal Wear)",
+            Some(0.12),
+            17_800,
+            18_000,
+            18_000,
+            60,
+        );
+        let mut cold_sales = healthy_sales(18_700, 21);
+        // 4 historical fills in 30d, but 0 in the last 7d -> must be rejected when min_fills_7d=1.
+        cold_sales.prices_30d = vec![
+            (15_500, false),
+            (15_800, false),
+            (16_000, false),
+            (16_200, false),
+        ];
+        let book = vec![BuyOrderEntry {
+            price: 16_500,
+            qty: Some(1),
+            quantity: None,
+            expression: None,
+        }];
+        let mut criteria = sample_criteria(ItemScope::KnivesAndGloves);
+        criteria.min_budget_brl = 350.0;
+        criteria.max_budget_brl = 1000.0;
+
+        let res = evaluate_buy_order_with_trend(
+            &listing,
+            17_800,
+            &cold_sales,
+            &book,
+            &criteria,
+            6.0,
+            4,
+            1,
+            Some(-5.0),
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(res.reason.starts_with("no_recent_fills_7d"));
     }
 
     #[test]
@@ -1321,6 +1399,8 @@ mod tests {
             min_budget_brl: 350.0,
             max_budget_brl: 960.0,
             min_net_margin_pct: 3.0,
+            min_net_margin_pct_raise: 4.0,
+            min_profit_brl_raise: 20.0,
             min_trend_pct: -3.0,
             cancel_trend_pct: -5.0,
             min_sales_7d_raise: 10,
@@ -1392,6 +1472,27 @@ mod tests {
         assert!(matches!(
             decide_bo_action(&order, &st_crash, &book_outbid, &policy, 5.71, 17_000, 0),
             BoManagementAction::Cancel { .. }
+        ));
+
+        // 6. Low-profit penny war ($63.90 -> $64.20 = +R$11 < R$20 / +3.2% < 4.0%) -> Keep
+        let small_order = MyBuyOrder {
+            id: "bo-small".to_string(),
+            price: 6_390,
+            qty: Some(1),
+            market_hash_name: Some("★ Huntsman Knife | Freehand (Factory New)".to_string()),
+            expression: None,
+            hybrid_properties: None,
+            created_at: None,
+        };
+        let small_sales = healthy_sales(6_860, 37);
+        let small_book = vec![
+            BuyOrderEntry { price: 6_410, qty: Some(1), quantity: None, expression: None },
+            BuyOrderEntry { price: 6_390, qty: Some(1), quantity: None, expression: None },
+        ];
+        let st_small = evaluate_my_buy_order(&small_order, Some(6_759), &small_sales, &small_book, 5.71, 3.0, -3.0, None);
+        assert!(matches!(
+            decide_bo_action(&small_order, &st_small, &small_book, &policy, 5.71, 17_000, 0),
+            BoManagementAction::Keep { .. }
         ));
     }
 }

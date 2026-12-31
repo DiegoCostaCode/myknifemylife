@@ -106,6 +106,7 @@ async fn main() -> Result<()> {
             interval_secs,
             target_discount_pct,
             min_historical_fills,
+            min_historical_fills_7d,
             max_skins,
             min_trend_pct,
             cooldown_hours,
@@ -129,6 +130,7 @@ async fn main() -> Result<()> {
                 max_brl = cli.max_budget_brl,
                 target_discount_pct,
                 min_historical_fills,
+                min_historical_fills_7d,
                 max_skins,
                 min_trend_pct,
                 cooldown_hours,
@@ -145,6 +147,7 @@ async fn main() -> Result<()> {
                     &notifiers,
                     target_discount_pct,
                     min_historical_fills,
+                    min_historical_fills_7d,
                     max_skins,
                     min_trend_pct,
                 )
@@ -171,6 +174,8 @@ async fn main() -> Result<()> {
         Command::ManageBo {
             min_trend_pct,
             min_sales_7d_raise,
+            min_roi_raise_pct,
+            min_profit_brl_raise,
         } => {
             let api_key = cli.require_csfloat_api_key()?;
             let mut trade_store = TradeStateStore::load(
@@ -186,6 +191,8 @@ async fn main() -> Result<()> {
                 &notifiers,
                 min_trend_pct,
                 min_sales_7d_raise,
+                min_roi_raise_pct,
+                min_profit_brl_raise,
             )
             .await
         }
@@ -193,6 +200,8 @@ async fn main() -> Result<()> {
             interval_secs,
             min_trend_pct,
             min_sales_7d_raise,
+            min_roi_raise_pct,
+            min_profit_brl_raise,
         } => {
             let api_key = cli.require_csfloat_api_key()?;
             let mut trade_store = TradeStateStore::load(
@@ -207,6 +216,8 @@ async fn main() -> Result<()> {
                 auto_bo = cli.auto_bo,
                 dry_run = cli.dry_run,
                 min_net_margin_pct = cli.min_net_margin_pct,
+                min_roi_raise_pct,
+                min_profit_brl_raise,
                 min_trend_pct,
                 cancel_trend_pct = cli.auto_bo_cancel_trend_pct,
                 "Starting autonomous Buy Order manager (watch-manage-bo; press Ctrl+C to stop)"
@@ -220,6 +231,8 @@ async fn main() -> Result<()> {
                     &notifiers,
                     min_trend_pct,
                     min_sales_7d_raise,
+                    min_roi_raise_pct,
+                    min_profit_brl_raise,
                 )
                 .await
                 {
@@ -775,6 +788,7 @@ async fn run_buy_orders_scan(
         client,
         target_discount_pct,
         min_historical_fills,
+        0,
         max_skins,
         None,
         None,
@@ -799,6 +813,7 @@ async fn run_watch_bo_cycle(
     notifiers: &[Box<dyn Notifier>],
     target_discount_pct: f64,
     min_historical_fills: u32,
+    min_historical_fills_7d: u32,
     max_skins: usize,
     min_trend_pct: f64,
 ) -> Result<()> {
@@ -807,6 +822,7 @@ async fn run_watch_bo_cycle(
         client,
         target_discount_pct,
         min_historical_fills,
+        min_historical_fills_7d,
         max_skins,
         Some(min_trend_pct),
         Some(store),
@@ -1072,6 +1088,7 @@ async fn collect_buy_order_report(
     client: &CsFloatClient,
     target_discount_pct: f64,
     min_historical_fills: u32,
+    min_historical_fills_7d: u32,
     max_skins: usize,
     min_trend_pct: Option<f64>,
     seen_store: Option<&dyn SeenStore>,
@@ -1217,6 +1234,7 @@ async fn collect_buy_order_report(
                 &criteria,
                 target_discount_pct,
                 min_historical_fills,
+                min_historical_fills_7d,
                 min_trend_pct,
             ) {
                 misses.push(miss);
@@ -1243,6 +1261,7 @@ async fn collect_buy_order_report(
             &criteria,
             target_discount_pct,
             min_historical_fills,
+            min_historical_fills_7d,
             min_trend_pct,
         ) {
             Some(Ok(_)) => {
@@ -1296,6 +1315,7 @@ async fn collect_buy_order_report(
                     &criteria,
                     target_discount_pct,
                     min_historical_fills,
+                    min_historical_fills_7d,
                     min_trend_pct,
                 ) {
                     Some(Ok(mut opp)) => {
@@ -1446,6 +1466,7 @@ async fn run_my_buy_orders(
 /// Autonomous Buy Order management cycle (`manage-bo` / `watch-manage-bo`).
 /// Audits all active BOs against live floor, order book, sales history, and wallet balance,
 /// then applies `Raise`, `Lower`, or `Cancel` actions when `cli.auto_bo && !cli.dry_run`.
+#[allow(clippy::too_many_arguments)]
 async fn run_manage_bo_cycle(
     cli: &Cli,
     client: &CsFloatClient,
@@ -1453,6 +1474,8 @@ async fn run_manage_bo_cycle(
     notifiers: &[Box<dyn Notifier>],
     min_trend_pct: f64,
     min_sales_7d_raise: u32,
+    min_roi_raise_pct: f64,
+    min_profit_brl_raise: f64,
 ) -> Result<()> {
     let usd_brl = fetch_usd_brl_rate(cli.usd_brl_fallback).await;
     let balance_cents = client.fetch_my_balance_cents().await?;
@@ -1469,6 +1492,8 @@ async fn run_manage_bo_cycle(
         min_budget_brl: cli.min_budget_brl,
         max_budget_brl: cli.max_budget_brl,
         min_net_margin_pct: cli.min_net_margin_pct,
+        min_net_margin_pct_raise: min_roi_raise_pct,
+        min_profit_brl_raise,
         min_trend_pct,
         cancel_trend_pct: cli.auto_bo_cancel_trend_pct,
         min_sales_7d_raise,

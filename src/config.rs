@@ -338,9 +338,12 @@ pub enum Command {
         /// Target discount (%) below conservative resale value
         #[arg(long, env = "BO_TARGET_DISCOUNT_PCT", default_value_t = 6.0)]
         target_discount_pct: f64,
-        /// Minimum historical sales that actually filled at or below target discount
-        #[arg(long, env = "BO_MIN_HISTORICAL_FILLS", default_value_t = 2)]
+        /// Minimum historical sales (30d) that actually filled at or below target discount
+        #[arg(long, env = "BO_MIN_HISTORICAL_FILLS", default_value_t = 4)]
         min_historical_fills: u32,
+        /// Minimum recent sales (last 7d) that actually filled at or below target discount
+        #[arg(long, env = "BO_MIN_HISTORICAL_FILLS_7D", default_value_t = 1)]
+        min_historical_fills_7d: u32,
         /// Max unique liquid skins to inspect per cycle (keep <= 12 to respect 20/min buy-orders rate limit)
         #[arg(long, env = "BO_MAX_SKINS", default_value_t = 10)]
         max_skins: usize,
@@ -368,6 +371,12 @@ pub enum Command {
         /// Minimum 7-day sales required before automatically raising an outbid Buy Order
         #[arg(long, env = "BO_MANAGE_MIN_SALES_7D", default_value_t = 10)]
         min_sales_7d_raise: u32,
+        /// Minimum net ROI (%) required before proactively raising a BO to win #1 (avoids tight bidding wars)
+        #[arg(long, env = "BO_MANAGE_MIN_ROI_RAISE_PCT", default_value_t = 4.0)]
+        min_roi_raise_pct: f64,
+        /// Minimum net profit in BRL required before proactively raising a BO (avoids $0.10 penny wars)
+        #[arg(long, env = "BO_MANAGE_MIN_PROFIT_BRL", default_value_t = 20.0)]
+        min_profit_brl_raise: f64,
     },
     /// Continuously manage your active Buy Orders on an interval (raise/lower/cancel autonomously)
     WatchManageBo {
@@ -380,6 +389,12 @@ pub enum Command {
         /// Minimum 7-day sales required before automatically raising an outbid Buy Order
         #[arg(long, env = "BO_MANAGE_MIN_SALES_7D", default_value_t = 10)]
         min_sales_7d_raise: u32,
+        /// Minimum net ROI (%) required before proactively raising a BO to win #1 (avoids tight bidding wars)
+        #[arg(long, env = "BO_MANAGE_MIN_ROI_RAISE_PCT", default_value_t = 4.0)]
+        min_roi_raise_pct: f64,
+        /// Minimum net profit in BRL required before proactively raising a BO (avoids $0.10 penny wars)
+        #[arg(long, env = "BO_MANAGE_MIN_PROFIT_BRL", default_value_t = 20.0)]
+        min_profit_brl_raise: f64,
     },
     /// Serialized RabbitMQ worker (`prefetch=1`) consuming `actions.topic` and executing CSFloat mutations (`EXECUTOR_MODE=off|dry-run|on`)
     Executor,
