@@ -2,6 +2,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+use crate::domain::action::{ActionsMode, ExecutorMode};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ItemScope {
     /// Any liquid CS2 skin: knives, gloves, and weapon skins (excludes cases/stickers/agents)
@@ -89,6 +91,15 @@ pub struct Cli {
     )]
     pub exclude_float_capped_traps: bool,
 
+    /// Skip pattern-dominated finishes (Case Hardened, Heat Treated) in Buy Orders due to adverse selection
+    #[arg(
+        long,
+        env = "EXCLUDE_PATTERN_TRAPS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub exclude_pattern_traps: bool,
+
     /// Number of CSFloat pages (50 items each) to scan per cycle
     #[arg(long, env = "SCAN_PAGES", default_value_t = 3)]
     pub scan_pages: usize,
@@ -169,6 +180,132 @@ pub struct Cli {
     /// RabbitMQ routing key used for verified CSFloat deal alerts
     #[arg(long, env = "RABBITMQ_ROUTING_KEY", default_value = "csfloat.deal.found")]
     pub rabbitmq_routing_key: String,
+
+    // --- Autonomous Auto-Buy Guardrails (disabled by default until explicitly enabled) ---
+    /// Enable autonomous instant buying (`POST /api/v1/listings/buy`) on qualifying snipes without approval
+    #[arg(
+        long,
+        env = "AUTO_BUY_ENABLED",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub auto_buy: bool,
+
+    /// Optional hard cap per autonomous purchase in BRL (defaults to MAX_BUDGET_BRL)
+    #[arg(long, env = "AUTO_BUY_MAX_PRICE_BRL")]
+    pub auto_buy_max_price_brl: Option<f64>,
+
+    /// Minimum net profit margin (%) after CSFloat 2% fee required for Auto-Buy (conservative default: 5.0%)
+    #[arg(long, env = "AUTO_BUY_MIN_NET_MARGIN_PCT", default_value_t = 5.0)]
+    pub auto_buy_min_net_margin_pct: f64,
+
+    /// Minimum completed CSFloat sales in the last 7 days required for Auto-Buy (conservative default: 15)
+    #[arg(long, env = "AUTO_BUY_MIN_SALES_7D", default_value_t = 15)]
+    pub auto_buy_min_sales_7d: u32,
+
+    /// Minimum 3-vs-10 sale trend (%) required for Auto-Buy (conservative default: -2.0%)
+    #[arg(
+        long,
+        env = "AUTO_BUY_MIN_TREND_PCT",
+        default_value_t = -2.0,
+        allow_hyphen_values = true
+    )]
+    pub auto_buy_min_trend_pct: f64,
+
+    /// Minimum seller completion reliability (%) required for Auto-Buy (conservative default: 95%)
+    #[arg(long, env = "AUTO_BUY_MIN_SELLER_RELIABILITY_PCT", default_value_t = 95.0)]
+    pub auto_buy_min_seller_reliability_pct: f64,
+
+    /// Maximum autonomous purchases allowed per rolling 24h window (default: 1)
+    #[arg(long, env = "AUTO_BUY_MAX_PER_DAY", default_value_t = 1)]
+    pub auto_buy_max_per_day: u32,
+
+    // --- Autonomous Buy Order Management & Creation Guardrails ---
+    /// Enable autonomous Buy Order editing/cancelling (`PATCH`/`DELETE`/`POST /api/v1/buy-orders`)
+    #[arg(
+        long,
+        env = "AUTO_BO_ENABLED",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub auto_bo: bool,
+
+    /// Enable autonomous Buy Order creation in `watch-bo` when new opportunities qualify
+    #[arg(
+        long,
+        env = "AUTO_BO_CREATE_ENABLED",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub auto_bo_create: bool,
+
+    /// Maximum total active Buy Orders allowed when auto-creating new orders (default: 10)
+    #[arg(long, env = "AUTO_BO_MAX_ACTIVE", default_value_t = 10)]
+    pub auto_bo_max_active: usize,
+
+    /// Maximum autonomous price edits per skin per 24h (anti-bidding-war circuit breaker)
+    #[arg(long, env = "AUTO_BO_MAX_EDITS_PER_DAY", default_value_t = 3)]
+    pub auto_bo_max_edits_per_day: u32,
+
+    /// Automatically cancel an active Buy Order when 3-vs-10 trend drops at or below this % (falling knife guard)
+    #[arg(
+        long,
+        env = "AUTO_BO_CANCEL_TREND_PCT",
+        default_value_t = -5.0,
+        allow_hyphen_values = true
+    )]
+    pub auto_bo_cancel_trend_pct: f64,
+
+    /// Minimum USD savings vs #2 bid required before triggering a smart down-bid
+    #[arg(long, env = "AUTO_BO_MIN_DOWNBID_SAVINGS_USD", default_value_t = 1.0)]
+    pub auto_bo_min_downbid_savings_usd: f64,
+
+    /// Persistent guardrail state file (tracks 24h buy counts and anti-bidding-war edit counts)
+    #[arg(long, env = "TRADE_STATE_PATH", default_value = "data/trade_state.json")]
+    pub trade_state_path: PathBuf,
+
+    /// Append-only JSONL audit log for all autonomous trade & Buy Order actions
+    #[arg(long, env = "TRADE_AUDIT_PATH", default_value = "data/trade_audit.jsonl")]
+    pub trade_audit_path: PathBuf,
+
+    // --- Event-Driven Actions Bus (`actions.topic` -> `trade-executor`) ---
+    /// Master execution mode for the `trade-executor` worker: `off`, `dry-run`, or `on`
+    #[arg(
+        long,
+        value_enum,
+        env = "EXECUTOR_MODE",
+        default_value_t = ExecutorMode::DryRun
+    )]
+    pub executor_mode: ExecutorMode,
+
+    /// How producers (`radar`, `radar-bo`, `bo-manager`) dispatch autonomous actions: `off`, `direct`, or `rabbitmq`
+    #[arg(
+        long,
+        value_enum,
+        env = "ACTIONS_MODE",
+        default_value_t = ActionsMode::Off
+    )]
+    pub actions_mode: ActionsMode,
+
+    /// RabbitMQ Topic Exchange for agnostic autonomous action commands
+    #[arg(long, env = "ACTIONS_EXCHANGE", default_value = "actions.topic")]
+    pub actions_exchange: String,
+
+    /// Durable RabbitMQ queue consumed serially (`prefetch=1`) by `trade-executor`
+    #[arg(long, env = "ACTIONS_QUEUE", default_value = "csfloat.actions.execute")]
+    pub actions_queue: String,
+
+    /// Binding key routing CSFloat action commands into `ACTIONS_QUEUE`
+    #[arg(long, env = "ACTIONS_BINDING_KEY", default_value = "csfloat.action.#")]
+    pub actions_binding_key: String,
+
+    /// Dead-letter exchange for failed action commands
+    #[arg(long, env = "ACTIONS_DLX", default_value = "actions.dlx")]
+    pub actions_dlx: String,
+
+    /// Dead-letter queue for failed action commands
+    #[arg(long, env = "ACTIONS_DLQ", default_value = "csfloat.actions.dlq")]
+    pub actions_dlq: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -193,6 +330,59 @@ pub enum Command {
         #[arg(long, default_value_t = 15)]
         max_skins: usize,
     },
+    /// Continuously poll CSFloat for real high-ROI Buy Order opportunities and alert via Telegram/RabbitMQ/Sound
+    WatchBo {
+        /// Polling interval in seconds (default 300s = 5 min, safe alongside `watch`)
+        #[arg(long, env = "WATCH_BO_INTERVAL_SECS", default_value_t = 300)]
+        interval_secs: u64,
+        /// Target discount (%) below conservative resale value
+        #[arg(long, env = "BO_TARGET_DISCOUNT_PCT", default_value_t = 6.0)]
+        target_discount_pct: f64,
+        /// Minimum historical sales that actually filled at or below target discount
+        #[arg(long, env = "BO_MIN_HISTORICAL_FILLS", default_value_t = 2)]
+        min_historical_fills: u32,
+        /// Max unique liquid skins to inspect per cycle (keep <= 12 to respect 20/min buy-orders rate limit)
+        #[arg(long, env = "BO_MAX_SKINS", default_value_t = 10)]
+        max_skins: usize,
+        /// Reject skins whose 3-vs-10 sale trend is at or below this % (anti-falling-knife guard)
+        #[arg(long, env = "BO_MIN_TREND_PCT", default_value_t = -5.0, allow_hyphen_values = true)]
+        min_trend_pct: f64,
+        /// Cooldown hours before re-alerting the same skin Buy Order opportunity (anti-spam)
+        #[arg(long, env = "BO_COOLDOWN_HOURS", default_value_t = 6)]
+        cooldown_hours: i64,
+        /// Path to JSON file storing already-alerted Buy Order opportunities
+        #[arg(long, env = "SEEN_BO_STORE_PATH", default_value = "data/seen_buy_orders.json")]
+        seen_bo_store_path: PathBuf,
+    },
+    /// On-demand audit of your own active CSFloat Buy Orders (`/api/v1/me/buy-orders`)
+    MyBo {
+        /// Reject recommending an outbid when 3-vs-10 sale trend is at or below this %
+        #[arg(long, env = "BO_MIN_TREND_PCT", default_value_t = -5.0, allow_hyphen_values = true)]
+        min_trend_pct: f64,
+    },
+    /// Run a single autonomous Buy Order management cycle (raise/lower/cancel active BOs per guardrails)
+    ManageBo {
+        /// Reject raising a Buy Order when 3-vs-10 sale trend is below this %
+        #[arg(long, env = "BO_MANAGE_MIN_TREND_PCT", default_value_t = -3.0, allow_hyphen_values = true)]
+        min_trend_pct: f64,
+        /// Minimum 7-day sales required before automatically raising an outbid Buy Order
+        #[arg(long, env = "BO_MANAGE_MIN_SALES_7D", default_value_t = 10)]
+        min_sales_7d_raise: u32,
+    },
+    /// Continuously manage your active Buy Orders on an interval (raise/lower/cancel autonomously)
+    WatchManageBo {
+        /// Polling interval in seconds (default 600s = 10 min, quota-safe alongside `watch` + `watch-bo`)
+        #[arg(long, env = "BO_MANAGE_INTERVAL_SECS", default_value_t = 600)]
+        interval_secs: u64,
+        /// Reject raising a Buy Order when 3-vs-10 sale trend is below this %
+        #[arg(long, env = "BO_MANAGE_MIN_TREND_PCT", default_value_t = -3.0, allow_hyphen_values = true)]
+        min_trend_pct: f64,
+        /// Minimum 7-day sales required before automatically raising an outbid Buy Order
+        #[arg(long, env = "BO_MANAGE_MIN_SALES_7D", default_value_t = 10)]
+        min_sales_7d_raise: u32,
+    },
+    /// Serialized RabbitMQ worker (`prefetch=1`) consuming `actions.topic` and executing CSFloat mutations (`EXECUTOR_MODE=off|dry-run|on`)
+    Executor,
     /// Quick P2P / group-offer checker: compare a BRL offer against live CSFloat sales & floor
     Check {
         /// Skin name (shortcuts supported, e.g. "Bayonet | Black Laminate (WW)" — ★ and wear expand automatically)
@@ -230,6 +420,16 @@ pub struct RabbitMqConfig {
     pub url: String,
     pub exchange: String,
     pub routing_key: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionBusConfig {
+    pub rabbitmq_url: String,
+    pub exchange: String,
+    pub queue: String,
+    pub binding_key: String,
+    pub dlx: String,
+    pub dlq: String,
 }
 
 #[derive(Debug, Clone)]
@@ -328,6 +528,23 @@ impl Cli {
             url,
             exchange: self.rabbitmq_exchange.clone(),
             routing_key: self.rabbitmq_routing_key.clone(),
+        })
+    }
+
+    pub fn action_bus_config(&self) -> Result<ActionBusConfig> {
+        let rabbitmq_url = self
+            .rabbitmq_url
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .context("RABBITMQ_URL is required when using RabbitMQ actions bus or `executor`")?;
+        Ok(ActionBusConfig {
+            rabbitmq_url,
+            exchange: self.actions_exchange.clone(),
+            queue: self.actions_queue.clone(),
+            binding_key: self.actions_binding_key.clone(),
+            dlx: self.actions_dlx.clone(),
+            dlq: self.actions_dlq.clone(),
         })
     }
 

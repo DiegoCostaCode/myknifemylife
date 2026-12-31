@@ -69,9 +69,137 @@ services:
       MIN_SALES_7D: ${MIN_SALES_7D:-5}
       SCAN_PAGES: ${SCAN_PAGES:-1}
       WATCH_INTERVAL_SECS: ${WATCH_INTERVAL_SECS:-120}
+      # Publishes qualifying snipes to RabbitMQ `actions.topic` (actual execution gated by trade-executor's EXECUTOR_MODE)
+      ACTIONS_MODE: ${ACTIONS_MODE:-rabbitmq}
+      ACTIONS_EXCHANGE: ${ACTIONS_EXCHANGE:-actions.topic}
+      AUTO_BUY_ENABLED: ${AUTO_BUY_ENABLED:-true}
+      AUTO_BUY_MIN_NET_MARGIN_PCT: ${AUTO_BUY_MIN_NET_MARGIN_PCT:-5.0}
+      AUTO_BUY_MIN_SALES_7D: ${AUTO_BUY_MIN_SALES_7D:-15}
+      AUTO_BUY_MIN_TREND_PCT: ${AUTO_BUY_MIN_TREND_PCT:--2.0}
+      AUTO_BUY_MIN_SELLER_RELIABILITY_PCT: ${AUTO_BUY_MIN_SELLER_RELIABILITY_PCT:-95.0}
+      AUTO_BUY_MAX_PER_DAY: ${AUTO_BUY_MAX_PER_DAY:-1}
     volumes:
       - ./data:/app/data
     command: ["watch"]
+
+  radar-bo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mkml-radar-bo
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      notify-hub:
+        condition: service_started
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-notify}:${RABBITMQ_PASS:-notify123}@rabbitmq:5672/%2f
+      RABBITMQ_EXCHANGE: ${RABBITMQ_EXCHANGE:-notifications.topic}
+      RABBITMQ_ROUTING_KEY: ${BO_RABBITMQ_ROUTING_KEY:-csfloat.buy_order.found}
+      ENABLE_SOUND: "false"
+      ITEM_SCOPE: ${BO_ITEM_SCOPE:-knives-and-gloves}
+      MIN_BUDGET_BRL: ${MIN_BUDGET_BRL:-350}
+      MAX_BUDGET_BRL: ${MAX_BUDGET_BRL:-960}
+      MIN_NET_MARGIN_PCT: ${BO_MIN_NET_MARGIN_PCT:-3.0}
+      MIN_SALES_7D: ${BO_MIN_SALES_7D:-15}
+      EXCLUDE_PATTERN_TRAPS: ${BO_EXCLUDE_PATTERN_TRAPS:-true}
+      SCAN_PAGES: ${BO_SCAN_PAGES:-1}
+      WATCH_BO_INTERVAL_SECS: ${WATCH_BO_INTERVAL_SECS:-300}
+      BO_TARGET_DISCOUNT_PCT: ${BO_TARGET_DISCOUNT_PCT:-6.0}
+      BO_MIN_HISTORICAL_FILLS: ${BO_MIN_HISTORICAL_FILLS:-2}
+      BO_MAX_SKINS: ${BO_MAX_SKINS:-10}
+      BO_MIN_TREND_PCT: ${BO_MIN_TREND_PCT:--5.0}
+      BO_COOLDOWN_HOURS: ${BO_COOLDOWN_HOURS:-6}
+      SEEN_BO_STORE_PATH: /app/data/seen_buy_orders.json
+      # Publishes new Buy Order proposals to RabbitMQ `actions.topic` (gated by trade-executor's EXECUTOR_MODE)
+      ACTIONS_MODE: ${ACTIONS_MODE:-rabbitmq}
+      ACTIONS_EXCHANGE: ${ACTIONS_EXCHANGE:-actions.topic}
+      AUTO_BO_CREATE_ENABLED: ${AUTO_BO_CREATE_ENABLED:-true}
+      AUTO_BO_MAX_ACTIVE: ${AUTO_BO_MAX_ACTIVE:-10}
+    volumes:
+      - ./data:/app/data
+    command: ["watch-bo"]
+
+  bo-manager:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mkml-bo-manager
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      notify-hub:
+        condition: service_started
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-notify}:${RABBITMQ_PASS:-notify123}@rabbitmq:5672/%2f
+      RABBITMQ_EXCHANGE: ${RABBITMQ_EXCHANGE:-notifications.topic}
+      RABBITMQ_ROUTING_KEY: csfloat.bo.managed
+      ENABLE_SOUND: "false"
+      MIN_BUDGET_BRL: ${MIN_BUDGET_BRL:-350}
+      MAX_BUDGET_BRL: ${MAX_BUDGET_BRL:-960}
+      MIN_NET_MARGIN_PCT: ${BO_MIN_NET_MARGIN_PCT:-3.0}
+      EXCLUDE_PATTERN_TRAPS: ${BO_EXCLUDE_PATTERN_TRAPS:-true}
+      # Publishes BO update/cancel commands to RabbitMQ `actions.topic` (gated by trade-executor's EXECUTOR_MODE)
+      ACTIONS_MODE: ${ACTIONS_MODE:-rabbitmq}
+      ACTIONS_EXCHANGE: ${ACTIONS_EXCHANGE:-actions.topic}
+      AUTO_BO_ENABLED: ${AUTO_BO_ENABLED:-true}
+      AUTO_BO_MAX_EDITS_PER_DAY: ${AUTO_BO_MAX_EDITS_PER_DAY:-3}
+      AUTO_BO_CANCEL_TREND_PCT: ${AUTO_BO_CANCEL_TREND_PCT:--5.0}
+      AUTO_BO_MIN_DOWNBID_SAVINGS_USD: ${AUTO_BO_MIN_DOWNBID_SAVINGS_USD:-1.0}
+      BO_MANAGE_INTERVAL_SECS: ${BO_MANAGE_INTERVAL_SECS:-600}
+      BO_MANAGE_MIN_TREND_PCT: ${BO_MANAGE_MIN_TREND_PCT:--3.0}
+      BO_MANAGE_MIN_SALES_7D: ${BO_MANAGE_MIN_SALES_7D:-10}
+    volumes:
+      - ./data:/app/data
+    command: ["watch-manage-bo"]
+
+  trade-executor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mkml-trade-executor
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      notify-hub:
+        condition: service_started
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-notify}:${RABBITMQ_PASS:-notify123}@rabbitmq:5672/%2f
+      RABBITMQ_EXCHANGE: ${RABBITMQ_EXCHANGE:-notifications.topic}
+      ENABLE_SOUND: "false"
+      # Master switch: "off" (idle), "dry-run" (simulate + measure latency & availability), or "on" (REAL trades!)
+      EXECUTOR_MODE: ${EXECUTOR_MODE:-dry-run}
+      ACTIONS_EXCHANGE: ${ACTIONS_EXCHANGE:-actions.topic}
+      ACTIONS_QUEUE: ${ACTIONS_QUEUE:-csfloat.actions.execute}
+      ACTIONS_BINDING_KEY: ${ACTIONS_BINDING_KEY:-csfloat.action.#}
+      ACTIONS_DLX: ${ACTIONS_DLX:-actions.dlx}
+      ACTIONS_DLQ: ${ACTIONS_DLQ:-csfloat.actions.dlq}
+      MAX_BUDGET_BRL: ${MAX_BUDGET_BRL:-960}
+      EXCLUDE_PATTERN_TRAPS: ${BO_EXCLUDE_PATTERN_TRAPS:-true}
+      AUTO_BUY_MIN_NET_MARGIN_PCT: ${AUTO_BUY_MIN_NET_MARGIN_PCT:-5.0}
+      AUTO_BUY_MIN_SALES_7D: ${AUTO_BUY_MIN_SALES_7D:-15}
+      AUTO_BUY_MIN_TREND_PCT: ${AUTO_BUY_MIN_TREND_PCT:--2.0}
+      AUTO_BUY_MIN_SELLER_RELIABILITY_PCT: ${AUTO_BUY_MIN_SELLER_RELIABILITY_PCT:-95.0}
+      AUTO_BUY_MAX_PER_DAY: ${AUTO_BUY_MAX_PER_DAY:-1}
+      AUTO_BO_MAX_ACTIVE: ${AUTO_BO_MAX_ACTIVE:-10}
+      AUTO_BO_MAX_EDITS_PER_DAY: ${AUTO_BO_MAX_EDITS_PER_DAY:-3}
+      TRADE_STATE_PATH: /app/data/trade_state.json
+      TRADE_AUDIT_PATH: /app/data/trade_audit.jsonl
+    volumes:
+      - ./data:/app/data
+    command: ["executor"]
 
 volumes:
   rabbitmq_data:

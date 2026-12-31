@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use std::f64::consts::PI;
 use tracing::debug;
 
-use crate::domain::knife::KnifeDeal;
+use crate::domain::knife::{BuyOrderOpportunity, KnifeDeal};
 use crate::ports::notifier::Notifier;
 
 /// Subtle glass-bell "plim" notifier (two-note C6 -> G6 gentle chime, synthesized in memory).
@@ -34,6 +34,11 @@ impl Notifier for SoundNotifier {
 
     async fn notify_deal(&self, deal: &KnifeDeal) -> Result<()> {
         debug!(listing_id = %deal.listing_id, "Playing subtle plim sound alert");
+        self.play_plim().await
+    }
+
+    async fn notify_buy_order(&self, opp: &BuyOrderOpportunity) -> Result<()> {
+        debug!(skin = %opp.market_hash_name, "Playing subtle plim sound alert for Buy Order");
         self.play_plim().await
     }
 }

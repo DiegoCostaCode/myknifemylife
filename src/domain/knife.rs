@@ -45,7 +45,11 @@ const FLOAT_CAPPED_FN_TRAP_FINISHES: &[&str] = &[
     "Scorched",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Pattern-dominated finishes prone to adverse selection in generic Buy Orders
+/// (historical median is inflated by blue-gem overpay, while generic BO fills deliver worst patterns).
+const PATTERN_TRAP_FINISHES: &[&str] = &["Case Hardened", "Heat Treated"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ItemKind {
     Knife,
     Glove,
@@ -86,6 +90,12 @@ pub struct Listing {
     pub listing_type: Option<String>,
     /// Listing price in USD cents (e.g., 45000 = $450.00).
     pub price: u64,
+    /// Minimum bargain offer in USD cents configured by seller (absent or 0 if bargaining disabled).
+    #[serde(default)]
+    pub min_offer_price: Option<u64>,
+    /// Maximum bargain discount percentage configured by seller.
+    #[serde(default)]
+    pub max_offer_discount: Option<u32>,
     pub item: ListingItem,
     #[serde(default)]
     pub reference: Option<PriceReference>,
@@ -176,6 +186,8 @@ pub struct BuyOrderOpportunity {
     pub kind: ItemKind,
     pub market_hash_name: String,
     pub floor_usd: f64,
+    pub floor_min_offer_usd: Option<f64>,
+    pub floor_float_value: Option<f64>,
     pub median_sale_usd: f64,
     pub fair_resale_usd: f64,
     pub target_bid_usd: f64,
@@ -188,6 +200,7 @@ pub struct BuyOrderOpportunity {
     pub net_margin_pct: f64,
     pub fills_at_target_30d: u32,
     pub fills_at_target_7d: u32,
+    pub avg_fill_usd: f64,
     pub min_real_sale_usd: f64,
     pub p10_real_sale_usd: f64,
     pub sales_7d: u32,
@@ -225,6 +238,192 @@ pub struct BuyOrderReport {
     pub skins_checked: usize,
     pub opportunities: Vec<BuyOrderOpportunity>,
     pub misses: Vec<BuyOrderMiss>,
+}
+
+/// Float/filter constraints attached to a CSFloat hybrid Buy Order (`/api/v1/me/buy-orders`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HybridProperties {
+    #[serde(default)]
+    pub min_float: Option<f64>,
+    #[serde(default)]
+    pub max_float: Option<f64>,
+}
+
+/// One of the authenticated user's own active Buy Orders returned by `GET /api/v1/me/buy-orders`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MyBuyOrder {
+    pub id: String,
+    pub price: u64,
+    #[serde(default)]
+    pub qty: Option<u32>,
+    #[serde(default)]
+    pub market_hash_name: Option<String>,
+    #[serde(default)]
+    pub expression: Option<String>,
+    #[serde(default)]
+    pub hybrid_properties: Option<HybridProperties>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+impl MyBuyOrder {
+    pub fn float_range_label(&self) -> Option<String> {
+        let hp = self.hybrid_properties.as_ref()?;
+        match (hp.min_float, hp.max_float) {
+            (Some(min), Some(max)) => Some(format!("{min:.2}-{max:.3}")),
+            (None, Some(max)) => Some(format!("<={max:.3}")),
+            (Some(min), None) => Some(format!(">={min:.2}")),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Actionable verdict for one of the user's standing Buy Orders (`my-bo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum MyBuyOrderVerdict {
+    /// Currently #1 (or tied for #1) in the matching Buy Order book.
+    TopOfBook,
+    /// Outbid, and raising to the next valid tick still clears min net margin without falling knife risk.
+    WorthOutbidding,
+    /// Outbid, but raising would yield tight/negative margin or the skin is dropping sharply.
+    HoldOrCancel,
+}
+
+impl MyBuyOrderVerdict {
+    pub fn code(self) -> &'static str {
+        match self {
+            MyBuyOrderVerdict::TopOfBook => "TOP_1",
+            MyBuyOrderVerdict::WorthOutbidding => "OUTBID_OK",
+            MyBuyOrderVerdict::HoldOrCancel => "HOLD_OR_CANCEL",
+        }
+    }
+
+    pub fn label_pt(self) -> &'static str {
+        match self {
+            MyBuyOrderVerdict::TopOfBook => "🟢 #1 NA FILA",
+            MyBuyOrderVerdict::WorthOutbidding => "🟢 VALE COBRIR",
+            MyBuyOrderVerdict::HoldOrCancel => "🔴 NÃO COBRIR",
+        }
+    }
+}
+
+/// Evaluated live status of one of the user's own Buy Orders (`my-bo`).
+#[derive(Debug, Clone, Serialize)]
+pub struct MyBuyOrderStatus {
+    pub order_id: String,
+    pub market_hash_name: String,
+    pub float_filter: Option<String>,
+    pub my_bid_usd: f64,
+    pub my_bid_brl: f64,
+    pub queue_rank: usize,
+    pub top_bo_usd: Option<f64>,
+    pub floor_usd: Option<f64>,
+    pub median_sale_usd: Option<f64>,
+    pub fair_resale_usd: Option<f64>,
+    pub trend_3v10_pct: Option<f64>,
+    pub sales_7d: u32,
+    pub next_bid_to_win_usd: Option<f64>,
+    pub next_bid_to_win_brl: Option<f64>,
+    pub net_profit_brl_if_outbid: Option<f64>,
+    pub net_margin_pct_if_outbid: Option<f64>,
+    pub verdict: MyBuyOrderVerdict,
+    pub reason: String,
+    pub item_url: Option<String>,
+}
+
+/// Full on-demand report for `my-bo`.
+#[derive(Debug, Clone, Serialize)]
+pub struct MyBuyOrdersReport {
+    pub generated_at: String,
+    pub usd_brl: f64,
+    pub min_net_margin_pct: f64,
+    pub orders: Vec<MyBuyOrderStatus>,
+}
+
+/// Kind of autonomous Buy Order action executed (or simulated in dry-run).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BoActionKind {
+    Raised,
+    Lowered,
+    Created,
+    Cancelled,
+}
+
+impl BoActionKind {
+    pub fn label_pt(self) -> &'static str {
+        match self {
+            BoActionKind::Raised => "⬆️ Subida (#1)",
+            BoActionKind::Lowered => "⬇️ Reduzida (proteção)",
+            BoActionKind::Created => "✅ Criada",
+            BoActionKind::Cancelled => "🗑️ Cancelada",
+        }
+    }
+}
+
+/// Record of an autonomous (or simulated) Buy Order mutation for alerting & audit logging.
+#[derive(Debug, Clone, Serialize)]
+pub struct BoActionExecution {
+    pub action: BoActionKind,
+    pub order_id: String,
+    pub market_hash_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ItemKind>,
+    pub float_filter: Option<String>,
+    pub old_price_usd: Option<f64>,
+    pub new_price_usd: Option<f64>,
+    pub new_price_brl: Option<f64>,
+    pub floor_usd: Option<f64>,
+    pub median_sale_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_profit_brl: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gross_discount_pct: Option<f64>,
+    pub expected_roi_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sales_7d: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trend_3v10_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fills_summary: Option<String>,
+    pub reason: String,
+    pub item_url: Option<String>,
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_latency_ms: Option<u64>,
+}
+
+/// Record of an autonomous (or simulated) instant `buy_now` purchase attempt for alerting & audit logging.
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoBuyExecution {
+    pub listing_id: String,
+    pub kind: ItemKind,
+    pub market_hash_name: String,
+    pub float_value: Option<f64>,
+    pub price_usd: f64,
+    pub price_brl: f64,
+    pub benchmark_usd: f64,
+    pub net_profit_brl: f64,
+    pub net_margin_pct: f64,
+    pub sales_7d: Option<u32>,
+    pub trend_3v10_pct: Option<f64>,
+    pub buy_url: String,
+    pub balance_after_usd: Option<f64>,
+    pub dry_run: bool,
+    /// Final outcome of this execution attempt: `true` if bought (or still buyable in dry-run), `false` otherwise.
+    pub bought: bool,
+    /// Optional reason when `bought == false` (e.g., already sold, insufficient balance, daily cap, API error).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_latency_ms: Option<u64>,
+    /// Populated during `dry-run` by probing `GET /api/v1/listings/{id}` at execution time
+    /// to verify whether the snipe was still available and at the expected price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_available_at_exec: Option<bool>,
 }
 
 /// Completed historical sale entry from `/api/v1/history/{market_hash_name}/sales`.
@@ -329,19 +528,27 @@ impl SalesSummary {
         }
     }
 
-    /// Counts how many completed sales in the 30d (and 7d) sample filled at or below `max_cents`.
-    pub fn count_fills_at_or_below(&self, max_cents: u64) -> (u32, u32) {
+    /// Counts how many completed sales in the 30d (and 7d) sample filled at or below `max_cents`,
+    /// along with the average realized price (USD cents) of those qualifying fills.
+    pub fn fill_stats_at_or_below(&self, max_cents: u64) -> (u32, u32, Option<u64>) {
         let mut fills_30d = 0u32;
         let mut fills_7d = 0u32;
+        let mut sum_cents = 0u128;
         for &(price, is_7d) in &self.prices_30d {
             if price <= max_cents {
                 fills_30d += 1;
+                sum_cents += price as u128;
                 if is_7d {
                     fills_7d += 1;
                 }
             }
         }
-        (fills_30d, fills_7d)
+        let avg_cents = if fills_30d > 0 {
+            Some((sum_cents / fills_30d as u128) as u64)
+        } else {
+            None
+        };
+        (fills_30d, fills_7d, avg_cents)
     }
 }
 
@@ -370,6 +577,7 @@ pub struct KnifeDeal {
     pub paint_seed: Option<u32>,
     pub price_usd: f64,
     pub price_brl: f64,
+    pub min_offer_usd: Option<f64>,
     pub benchmark_usd: f64,
     pub benchmark_brl: f64,
     pub floor_usd: Option<f64>,
@@ -430,6 +638,16 @@ pub struct ScanReport {
 impl Listing {
     pub fn buy_url(&self) -> String {
         format!("https://csfloat.com/item/{}", self.id)
+    }
+
+    /// Minimum valid bargain offer in USD cents when the seller has bargaining enabled below list price.
+    pub fn bargain_min_offer_cents(&self) -> Option<u64> {
+        if let Some(min_p) = self.min_offer_price.filter(|&p| p > 0 && p < self.price) {
+            return Some(min_p);
+        }
+        let disc = self.max_offer_discount.filter(|&d| d > 0 && d < 100)?;
+        let computed = ((self.price as f64) * (1.0 - disc as f64 / 100.0)).round() as u64;
+        (computed > 0 && computed < self.price).then_some(computed)
     }
 
     pub fn is_stattrak(&self) -> bool {
@@ -530,6 +748,12 @@ impl Listing {
         false
     }
 
+    /// Detects pattern-dominated finishes (e.g., Case Hardened, Heat Treated) unsuitable for
+    /// generic Buy Orders or blind Auto-Buy due to adverse selection.
+    pub fn is_pattern_trap(&self) -> bool {
+        is_pattern_trap_name(&self.item.market_hash_name)
+    }
+
     pub fn ref_base_price_cents(&self) -> Option<u64> {
         self.reference
             .as_ref()
@@ -596,6 +820,17 @@ pub fn is_knife_market_hash_name(name: &str) -> bool {
     KNIFE_ARCHETYPES.iter().any(|knife| name.contains(knife))
 }
 
+/// Infers `ItemKind` purely from a canonical `market_hash_name` (used in Buy Order cards).
+pub fn infer_item_kind_from_name(name: &str) -> ItemKind {
+    if is_knife_market_hash_name(name) {
+        ItemKind::Knife
+    } else if is_glove_market_hash_name(name) {
+        ItemKind::Glove
+    } else {
+        ItemKind::WeaponSkin
+    }
+}
+
 /// Returns `true` for CS2 Gloves and Hand Wraps.
 pub fn is_glove_market_hash_name(name: &str) -> bool {
     name.contains('★') && (name.contains("Gloves") || name.contains("Hand Wraps"))
@@ -617,6 +852,107 @@ pub fn normalize_market_hash_name(raw: &str) -> String {
         format!("★ {expanded}")
     } else {
         expanded
+    }
+}
+
+/// Shortens full wear names for compact mobile notifications (e.g., `(Minimal Wear)` -> `(MW)`).
+pub fn shorten_wear_in_name(name: &str) -> String {
+    name.replace("(Factory New)", "(FN)")
+        .replace("(Minimal Wear)", "(MW)")
+        .replace("(Field-Tested)", "(FT)")
+        .replace("(Well-Worn)", "(WW)")
+        .replace("(Battle-Scarred)", "(BS)")
+}
+
+/// Detects pattern-dominated finishes (Case Hardened, Heat Treated) by market_hash_name.
+pub fn is_pattern_trap_name(market_hash_name: &str) -> bool {
+    let finish = extract_finish_from_name(market_hash_name);
+    PATTERN_TRAP_FINISHES
+        .iter()
+        .any(|f| finish.eq_ignore_ascii_case(f) || finish.contains(f))
+}
+
+/// Returns structured CSFloat `HybridProperties` float bounds for autonomous Buy Order creation.
+/// Leaves Knife/Weapon FN and Vanilla skins unconstrained so generic orders fill faster.
+pub fn recommended_hybrid_properties(
+    kind: ItemKind,
+    market_hash_name: &str,
+) -> Option<HybridProperties> {
+    let wear = extract_wear_from_name(market_hash_name)?;
+    if wear.eq_ignore_ascii_case("Factory New") {
+        match kind {
+            ItemKind::Glove => Some(HybridProperties {
+                min_float: Some(0.06),
+                max_float: Some(0.068),
+            }),
+            ItemKind::Knife | ItemKind::WeaponSkin => None,
+        }
+    } else if wear.eq_ignore_ascii_case("Minimal Wear") {
+        let max_f = match kind {
+            ItemKind::Glove | ItemKind::Knife => 0.135,
+            ItemKind::WeaponSkin => 0.130,
+        };
+        Some(HybridProperties {
+            min_float: Some(0.07),
+            max_float: Some(max_f),
+        })
+    } else if wear.eq_ignore_ascii_case("Field-Tested") {
+        let max_f = match kind {
+            ItemKind::Glove | ItemKind::Knife => 0.330,
+            ItemKind::WeaponSkin => 0.300,
+        };
+        Some(HybridProperties {
+            min_float: Some(0.15),
+            max_float: Some(max_f),
+        })
+    } else {
+        None
+    }
+}
+
+/// Returns a ready-to-type CSFloat Buy Order float range recommendation by item kind & wear.
+pub fn recommended_buy_order_float_filter(kind: ItemKind, market_hash_name: &str) -> &'static str {
+    let Some(wear) = extract_wear_from_name(market_hash_name) else {
+        return "Sem filtro (Vanilla)";
+    };
+    if wear.eq_ignore_ascii_case("Factory New") {
+        match kind {
+            ItemKind::Glove => "0.06 - 0.068",
+            ItemKind::Knife => "Livre (ou <= 0.05)",
+            ItemKind::WeaponSkin => "Livre (ou <= 0.06)",
+        }
+    } else if wear.eq_ignore_ascii_case("Minimal Wear") {
+        match kind {
+            ItemKind::Glove | ItemKind::Knife => "0.07 - 0.135",
+            ItemKind::WeaponSkin => "0.07 - 0.130",
+        }
+    } else if wear.eq_ignore_ascii_case("Field-Tested") {
+        match kind {
+            ItemKind::Glove | ItemKind::Knife => "0.15 - 0.330",
+            ItemKind::WeaponSkin => "0.15 - 0.300",
+        }
+    } else {
+        "Livre (evitar max float)"
+    }
+}
+
+/// Returns an explicit reminder when a finish's resale depends heavily on pattern.
+pub fn buy_order_pattern_hint(market_hash_name: &str) -> Option<&'static str> {
+    let finish = extract_finish_from_name(market_hash_name);
+    let sensitive = [
+        "Fade",
+        "Doppler",
+        "Gamma Doppler",
+        "Marble Fade",
+        "Slaughter",
+        "Crimson Web",
+        "Case Hardened",
+        "Heat Treated",
+    ];
+    if sensitive.iter().any(|f| finish.contains(f)) {
+        Some("Livre (considerar menor anúncio)")
+    } else {
+        None
     }
 }
 
@@ -658,7 +994,10 @@ fn extract_finish_from_name(name: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_market_hash_name;
+    use super::{
+        ItemKind, Listing, ListingItem, SalesSummary, buy_order_pattern_hint,
+        normalize_market_hash_name, recommended_buy_order_float_filter, shorten_wear_in_name,
+    };
 
     #[test]
     fn normalizes_shortcuts_and_prepends_star_for_knives_and_gloves() {
@@ -678,5 +1017,82 @@ mod tests {
             normalize_market_hash_name("★ Flip Knife | Fade (FN)"),
             "★ Flip Knife | Fade (Factory New)"
         );
+    }
+
+    #[test]
+    fn detects_pattern_traps_and_shortens_wear_labels() {
+        let make = |name: &str| Listing {
+            id: "1".to_string(),
+            listing_type: Some("buy_now".to_string()),
+            price: 10_000,
+            min_offer_price: Some(9_000),
+            max_offer_discount: Some(10),
+            item: ListingItem {
+                market_hash_name: name.to_string(),
+                wear_name: None,
+                float_value: Some(0.03),
+                paint_seed: Some(123),
+                is_stattrak: Some(false),
+                is_souvenir: Some(false),
+                base_price: None,
+                predicted_price: None,
+                quantity: None,
+            },
+            reference: None,
+            seller: None,
+        };
+
+        assert!(make("★ Kukri Knife | Case Hardened (Factory New)").is_pattern_trap());
+        assert!(make("Desert Eagle | Heat Treated (Minimal Wear)").is_pattern_trap());
+        assert!(!make("★ Hand Wraps | CAUTION! (Minimal Wear)").is_pattern_trap());
+
+        assert_eq!(
+            shorten_wear_in_name("★ Hand Wraps | CAUTION! (Minimal Wear)"),
+            "★ Hand Wraps | CAUTION! (MW)"
+        );
+        assert_eq!(
+            recommended_buy_order_float_filter(
+                ItemKind::Glove,
+                "★ Hand Wraps | CAUTION! (Minimal Wear)"
+            ),
+            "0.07 - 0.135"
+        );
+        assert_eq!(
+            recommended_buy_order_float_filter(
+                ItemKind::Knife,
+                "★ Bayonet | Autotronic (Field-Tested)"
+            ),
+            "0.15 - 0.330"
+        );
+        assert_eq!(
+            recommended_buy_order_float_filter(ItemKind::Knife, "★ Bayonet"),
+            "Sem filtro (Vanilla)"
+        );
+        assert!(buy_order_pattern_hint("★ Flip Knife | Doppler (Factory New)").is_some());
+        assert!(buy_order_pattern_hint("★ Hand Wraps | CAUTION! (Minimal Wear)").is_none());
+    }
+
+    #[test]
+    fn computes_fill_count_and_average_fill_price() {
+        let summary = SalesSummary {
+            sales_7d: 18,
+            sales_30d: 30,
+            median_recent_price_cents: Some(16_500),
+            median_last3_price_cents: Some(16_500),
+            min_sale_30d_cents: Some(14_000),
+            p10_sale_30d_cents: Some(14_500),
+            trend_3v10_pct: Some(0.0),
+            sampled_sales: 4,
+            prices_30d: vec![
+                (14_000, true),
+                (15_000, false),
+                (16_000, true),
+                (17_000, true),
+            ],
+        };
+        let (f30, f7, avg) = summary.fill_stats_at_or_below(15_500);
+        assert_eq!(f30, 2);
+        assert_eq!(f7, 1);
+        assert_eq!(avg, Some(14_500));
     }
 }

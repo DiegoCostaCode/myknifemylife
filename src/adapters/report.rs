@@ -1,7 +1,9 @@
 use anyhow::Result;
 use std::fmt::Write;
 
-use crate::domain::knife::{BuyOrderReport, ScanReport};
+use crate::domain::knife::{
+    BuyOrderReport, MyBuyOrdersReport, ScanReport, recommended_buy_order_float_filter,
+};
 
 /// Renders a token-optimized TSV dossier (~70% fewer tokens than pretty JSON).
 ///
@@ -215,8 +217,11 @@ pub fn print_buy_orders_console(report: &BuyOrderReport) {
             o.market_hash_name
         );
         println!(
-            "   Encomenda sugerida (#1 fila): R$ {:.2} (${:.2}) | Maior BO atual: {}",
-            o.suggested_bid_brl, o.suggested_bid_usd, top_bo
+            "   Encomenda sugerida (#1 fila): R$ {:.2} (${:.2}) | Float ideal: {} | Maior BO: {}",
+            o.suggested_bid_brl,
+            o.suggested_bid_usd,
+            recommended_buy_order_float_filter(o.kind, &o.market_hash_name),
+            top_bo
         );
         println!(
             "   Revenda conservadora:         ${:.2} (floor ${:.2} | med10 ${:.2} | tend. {})",
@@ -237,6 +242,104 @@ pub fn print_buy_orders_console(report: &BuyOrderReport) {
         println!("   Abrir no CSFloat:             {}", o.item_url);
         println!("==================================================================");
     }
+}
+
+pub fn render_my_buy_orders_llm_tsv(report: &MyBuyOrdersReport) -> String {
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(
+        out,
+        "# META mode=my_buy_orders ts={} usd_brl={:.4} min_roi={:.1}% active_orders={}",
+        report.generated_at,
+        report.usd_brl,
+        report.min_net_margin_pct,
+        report.orders.len(),
+    );
+    let _ = writeln!(out, "# MY_BUY_ORDERS");
+    if report.orders.is_empty() {
+        let _ = writeln!(out, "(none)");
+    } else {
+        let _ = writeln!(
+            out,
+            "verdict\trank\tskin\tflt\tmy_usd\ttop_bo\tnext_usd\tfloor\tmed10\ttrend3v10\ts7d\tnet_brl\troi%\treason\turl"
+        );
+        for o in &report.orders {
+            let _ = writeln!(
+                out,
+                "{}\t#{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                o.verdict.code(),
+                o.queue_rank,
+                sanitize_tsv(&o.market_hash_name),
+                o.float_filter.as_deref().unwrap_or("-"),
+                o.my_bid_usd,
+                opt_usd(o.top_bo_usd),
+                opt_usd(o.next_bid_to_win_usd),
+                opt_usd(o.floor_usd),
+                opt_usd(o.median_sale_usd),
+                opt_signed_pct(o.trend_3v10_pct),
+                o.sales_7d,
+                o.net_profit_brl_if_outbid
+                    .map(|p| format!("{p:+.0}"))
+                    .unwrap_or_else(|| "-".to_string()),
+                opt_signed_pct(o.net_margin_pct_if_outbid),
+                sanitize_tsv(&o.reason),
+                o.item_url.as_deref().unwrap_or("-"),
+            );
+        }
+    }
+    out
+}
+
+pub fn render_my_buy_orders_json(report: &MyBuyOrdersReport) -> Result<String> {
+    Ok(serde_json::to_string(report)?)
+}
+
+pub fn print_my_buy_orders_console(report: &MyBuyOrdersReport) {
+    if report.orders.is_empty() {
+        println!("Você não tem nenhuma Buy Order ativa no CSFloat.");
+        return;
+    }
+
+    println!(
+        "=== Suas Buy Orders Ativas ({}) | USD/BRL R$ {:.4} ===",
+        report.orders.len(),
+        report.usd_brl
+    );
+    for o in &report.orders {
+        let flt = o.float_filter.as_deref().unwrap_or("geralzão");
+        let top = opt_usd(o.top_bo_usd);
+        let floor = opt_usd(o.floor_usd);
+        let med10 = opt_usd(o.median_sale_usd);
+        let trend = opt_signed_pct(o.trend_3v10_pct);
+
+        println!("------------------------------------------------------------------");
+        println!("{} | {} [float: {}]", o.verdict.label_pt(), o.market_hash_name, flt);
+        println!(
+            "   Posição: #{} | Sua BO: ${:.2} (R$ {:.2}) | Topo #1: ${}",
+            o.queue_rank, o.my_bid_usd, o.my_bid_brl, top
+        );
+        println!(
+            "   Mercado: floor ${} | med10 ${} | giro 7d: {} | tend.: {}",
+            floor, med10, o.sales_7d, trend
+        );
+        if let Some(next_usd) = o.next_bid_to_win_usd {
+            let next_brl = o.next_bid_to_win_brl.unwrap_or(0.0);
+            let roi = opt_signed_pct(o.net_margin_pct_if_outbid);
+            let profit = o
+                .net_profit_brl_if_outbid
+                .map(|p| format!("{p:+.2}"))
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "   Se cobrir -> ${:.2} (R$ {:.2}): R$ {} ({} líq. -2%) | {}",
+                next_usd, next_brl, profit, roi, o.reason
+            );
+        } else {
+            println!("   Status:  {}", o.reason);
+        }
+        if let Some(url) = &o.item_url {
+            println!("   Floor:   {url}");
+        }
+    }
+    println!("------------------------------------------------------------------");
 }
 
 fn sanitize_tsv(s: &str) -> String {
@@ -297,6 +400,7 @@ mod tests {
                 paint_seed: Some(12),
                 price_usd: 405.0,
                 price_brl: 2287.72,
+                min_offer_usd: None,
                 benchmark_usd: 428.12,
                 benchmark_brl: 2418.32,
                 floor_usd: Some(428.12),

@@ -8,14 +8,19 @@ use crate::ports::store::SeenStore;
 
 const SEEN_TTL_DAYS: i64 = 14;
 
-/// Persists alerted listing IDs locally in JSON with automatic 14-day TTL pruning.
+/// Persists alerted IDs/keys locally in JSON with configurable TTL pruning.
 pub struct JsonSeenStore {
     path: PathBuf,
+    ttl: Duration,
     entries: HashMap<String, DateTime<Utc>>,
 }
 
 impl JsonSeenStore {
     pub fn load(path: PathBuf) -> Result<Self> {
+        Self::load_with_ttl(path, Duration::days(SEEN_TTL_DAYS))
+    }
+
+    pub fn load_with_ttl(path: PathBuf, ttl: Duration) -> Result<Self> {
         let entries = if path.exists() {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read seen store at {}", path.display()))?;
@@ -24,20 +29,24 @@ impl JsonSeenStore {
             HashMap::new()
         };
 
-        let mut store = Self { path, entries };
+        let mut store = Self { path, ttl, entries };
         store.prune_expired();
         Ok(store)
     }
 
     fn prune_expired(&mut self) {
-        let cutoff = Utc::now() - Duration::days(SEEN_TTL_DAYS);
+        let cutoff = Utc::now() - self.ttl;
         self.entries.retain(|_, seen_at| *seen_at >= cutoff);
     }
 }
 
 impl SeenStore for JsonSeenStore {
     fn is_seen(&self, listing_id: &str) -> bool {
-        self.entries.contains_key(listing_id)
+        let cutoff = Utc::now() - self.ttl;
+        self.entries
+            .get(listing_id)
+            .map(|seen_at| *seen_at >= cutoff)
+            .unwrap_or(false)
     }
 
     fn mark_seen(&mut self, listing_id: &str) {
